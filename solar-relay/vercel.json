@@ -1,0 +1,7 @@
+{
+  "rewrites": [
+    { "source": "/data", "destination": "/api/relay?r=data" },
+    { "source": "/login", "destination": "/api/relay?r=login" },
+    { "source": "/auth", "destination": "/api/relay?r=auth" }
+  ]
+}
