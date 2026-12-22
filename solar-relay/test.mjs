@@ -35,8 +35,20 @@ globalThis.fetch = async (url, opts = {}) => {
     assert.ok(opts.headers.authorization.startsWith("Bearer a"));
     return new Response(JSON.stringify({ current_power: power, energy_today: today, energy_lifetime: life, summary_date: sd(), last_report_at: Math.floor(T / 1000), status: "normal" }));
   }
+  if (url.includes("/telemetry/")) {
+    const a = +new URL(url).searchParams.get("start_at"), micro = url.includes("production_micro"), step = micro ? 300 : 900, iv = [];
+    assert.equal(new Date(a * 1000).toISOString().slice(11, 19), "05:00:00", "starts at local midnight");
+    if (denyUse) return new Response("{}", { status: 401 });
+    for (let e = a + step; e <= T / 1000 - 600; e += step) {
+      const m = (e - a) / 60, sun = m > 460 && m <= 1000 ? 4000 : 0, home = HOME, wh = (w) => Math.round(w * step / 3600);
+      if (micro) { if (m > 460 && m <= 1000) iv.push({ end_at: e, devices_reporting: 24, powr: sun, enwh: wh(sun) }); }
+      else iv.push({ end_at: e, devices_reporting: 1, enwh: mode === "reversed" ? wh(2 * sun - home) : mode === "clamped" ? Math.max(0, wh(2 * sun - home)) : wh(home) });
+    }
+    return new Response(JSON.stringify({ system_id: 1, granularity: "day", intervals: iv }));
+  }
   throw new Error("unexpected " + url);
 };
+let mode = "reversed", denyUse = false; const HOME = 1200;
 const call = async (path) => {
   const r = await handle(new Request("https://x.test" + path), env);
   const type = r.headers.get("content-type") || "";
@@ -62,11 +74,14 @@ T += 31 * minute; power = 2900; today = 15500;
 r = await call("/data");
 assert.equal(pulls(), 2); assert.equal(r.body.curve.length, 2); assert.equal(r.body.todayWh, 15500);
 
-T = Date.parse("2026-12-18T02:30:00Z"); power = 0; // 21:30 local, night
-await call("/data");
-assert.equal(pulls(), 3, "night pull after 4 h");
-T += 120 * minute; await call("/data");
-assert.equal(pulls(), 3, "no night pull inside 4 h");
+T = Date.parse("2026-12-17T22:45:00Z"); power = 0; today = 17000; // 17:45 local, after sunset: one closing call
+r = await call("/data");
+assert.equal(pulls(), 3, "one closing call after dark"); assert.equal(r.body.todayWh, 17000);
+T += 20 * minute; await call("/data");
+assert.equal(pulls(), 3, "only one closing call");
+T = Date.parse("2026-12-18T02:30:00Z"); await call("/data"); // 21:30 local
+T = Date.parse("2026-12-18T08:00:00Z"); await call("/data"); // 03:00 local
+assert.equal(pulls(), 3, "no calls at night at all");
 
 T = Date.parse("2026-12-18T17:00:00Z"); power = 3000; today = 2000; life = 92000; // next day, token expired
 r = await call("/data");
@@ -83,8 +98,8 @@ tokenStatus = 200;
 assert.equal((await call("/auth?k=adm&code=fresh")).status, 200);
 assert.equal((await call("/data")).body.status, "ok");
 
-T += 31 * minute;
-kv.set("calls", JSON.stringify({ month: "2026-12", n: 900, day: "2026-12-18", dn: 0, t: 0 }));
+T += 100 * minute; // budget spent: the wait stretches to the 90-minute maximum, then the guard refuses
+kv.set("calls", JSON.stringify({ month: "2026-12", n: 960, day: "2026-12-18", dn: 0, t: 0 }));
 const before = pulls(); r = await call("/data");
 assert.equal(pulls(), before); assert.equal(r.body.err, "budget");
 
@@ -98,4 +113,21 @@ assert.equal(v.status, 200); assert.equal((await v.json()).status, "ok");
 assert.equal((await GET(new Request("https://x.test/api/relay?r=auth&k=adm&code=zz"))).status, 200);
 assert.equal((await GET(new Request("https://x.test/api/relay?r=nope"))).status, 404);
 
+// Pace: a December day has about 9.5 h of daylight, so the 29 or so calls of a day come every ~20 minutes, never faster than 10.
+{ const kv0 = new Map(kv); kv.set("calls", JSON.stringify({ month: "2026-12", n: 523, day: "2026-12-19", dn: 0, t: 0 })); const mark = log.length;
+  for (let i = 0; i < 40; i++) { T = Date.parse("2026-12-19T11:30:00Z") + i * 5 * minute; await call("/data"); } // 06:30 onwards, polled every 5 minutes
+  const used = log.slice(mark).filter((l) => l.includes("/summary")).length; assert.ok(used >= 5 && used <= 9, "no calls before sunrise, then about one every 22 min: " + used); }
+// Home use beside solar: a whole day, polled every 15 minutes, with the meter backwards.
+const day = async (n0, every = 15) => { kv.delete("use"); kv.delete("data"); kv.set("calls", JSON.stringify({ month: "2026-12", n: n0, day: "", dn: 0, t: 0 })); const mark = log.length; let last;
+  for (let t = Date.parse("2026-12-20T05:00:00Z"); t < Date.parse("2026-12-21T04:59:00Z"); t += every * minute) { T = t; last = (await call("/data")).body; }
+  const l = log.slice(mark).filter((x) => x.includes("/systems/")); return { last, all: l.length, sum: l.filter((x) => x.includes("/summary")).length, use: l.filter((x) => x.includes("/telemetry/")).length }; };
+{ const x = await day(588), u = x.last.use; // 588 used, 12 days left: a share of 31
+  console.log("day:", x.all, "calls,", x.sum, "summary,", x.use, "home use;", u.hours.length, "hours,", u.wh, "Wh");
+  assert.ok(x.all <= 31 && x.sum >= 12, "stays in the share"); assert.equal(u.err, null); assert.ok(u.hours.length >= 21);
+  assert.ok(u.hours.every(([, w]) => Math.abs(w - HOME) < 60), "true use comes out of a backwards meter: " + JSON.stringify(u.hours));
+  assert.deepEqual(u.solar.find((h) => h[0] === 12), [12, 3996]);
+  mode = "right"; const y = await day(588); assert.equal(y.last.use.err, "meter", "a fixed meter with the old flag shows nothing"); assert.equal(y.last.use.hours.length, 0); assert.ok(y.last.use.solar.length > 5);
+  mode = "clamped"; assert.equal((await day(588)).last.use.err, "meter");
+  mode = "reversed"; denyUse = true; const z = await day(588); assert.equal(z.last.use.err, "production_micro 401"); assert.equal(z.use, 1, "asks once a day if the plan says no"); assert.equal(z.last.status, "ok"); denyUse = false;
+}
 console.log("relay ok,", log.length, "fetches");
