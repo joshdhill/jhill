@@ -12,9 +12,10 @@ const MIN_GAP = 10; // never ask more often than this, in minutes
 const MAX_GAP = 90; // and when the day's allowance is nearly spent, never wait longer than this inside daylight
 // Roughly where the panels are (city level), only to work out sunrise and sunset. Calls are spread over daylight; none at night.
 const LAT = 39.2, LON = -77.3;
-// THE ONE FLAG FOR THE METER. true: the consumption sensors read backwards, so real use = 2 x solar - what Enphase reports.
-// Set it to false once Enphase or the installer has fixed them. If it is wrong, the night hours come out impossible and no use is shown.
-const CT_REVERSED = true;
+// THE ONE FLAG FOR THE METER. Until this moment the consumption sensors read backwards, so real use = 2 x solar - what Enphase reports.
+// The meter was swapped on the morning of Dec 24, 2026; from then on Enphase's number is used as it is. If the new one turns out
+// to be backwards too, set a date far ahead ("2099-01-01T00:00:00-05:00"). If this is wrong, the night hours come out impossible and no use is shown.
+const CT_REVERSED_UNTIL = "2026-12-24T09:00:00-05:00";
 const USE_END = 23 * 60 + 30; // last look at home use, in local minutes
 
 const reply = (body, status = 200, type = "application/json") =>
@@ -110,7 +111,7 @@ async function pull(env, d, now, loc) {
 // 15-minute home use, from Enphase's consumption meter and the inverters' own production. Only today's hourly averages are given out.
 async function pullUse(env, u, now, loc, c) {
   const w = window_(loc), dayStart = Math.floor(now / 60000) * 60 - loc.min * 60, at = await accessToken(env);
-  const next = { date: loc.date, t: now, p: u && u.date === loc.date ? u.p : {}, last: u && u.date === loc.date ? u.last : -1, pt: u && u.date === loc.date ? u.pt : -1, out: u && u.date === loc.date ? u.out : null, err: null, stop: false };
+  const next = { date: loc.date, flag: CT_REVERSED_UNTIL, t: now, p: u && u.date === loc.date ? u.p : {}, last: u && u.date === loc.date ? u.last : -1, pt: u && u.date === loc.date ? u.pt : -1, out: u && u.date === loc.date ? u.out : null, err: null, stop: false };
   if (!at) return { ...next, err: "auth" };
   const get = async (path) => {
     const r = await fetch(`${API}/${env.SYSTEM_ID}/telemetry/${path}?start_at=${dayStart}&granularity=day&key=${encodeURIComponent(env.API_KEY)}`, { headers: { authorization: "Bearer " + at } });
@@ -126,18 +127,19 @@ async function pullUse(env, u, now, loc, c) {
     }
     const raw = {};
     for (const [q, , wh] of await get("consumption_meter")) raw[q] = (raw[q] || 0) + wh;
-    next.out = homeUse(raw, next.p, next.last, w, loc);
+    next.out = homeUse(raw, next.p, next.last, w, dayStart);
     if (next.out.meter) next.err = "meter";
   } catch (e) { next.err = e.err || "fetch"; next.stop = !!e.stop; }
   return next;
 }
 
-function homeUse(raw, p, last, w, loc) {
+function homeUse(raw, p, last, w, dayStart) {
+  const until = Date.parse(CT_REVERSED_UNTIL) / 1000;
   const use = {}; let dark = 0, bad = 0, reported = 0;
   for (const k of Object.keys(raw)) {
     const q = +k, isDark = (q + 1) * 15 <= w.start || q * 15 >= w.end;
     if (!isDark && (q + 1) * 15 > last) continue; // solar for this quarter hour is not in yet
-    const sun = p[q] || 0, wh = CT_REVERSED ? 2 * sun - raw[q] : raw[q], fine = wh >= 5 && wh <= 6000; // a home never uses nothing: under 20 W is a wrong reading
+    const sun = p[q] || 0, wh = dayStart + q * 900 < until ? 2 * sun - raw[q] : raw[q], fine = wh >= 5 && wh <= 6000; // a home never uses nothing: under 20 W is a wrong reading
     reported += raw[q];
     if (isDark) { dark++; if (!fine) bad++; }
     if (fine) use[q] = wh;
@@ -187,10 +189,10 @@ export async function handle(req, env) {
   }
   // Home use, on its own slower clock.
   c = budget(JSON.parse((await env.SOLAR.get("calls")) || "null"), loc);
-  const w = window_(loc), today = use && use.date === loc.date, cost = today && use.pt >= w.end ? 1 : 2;
+  const w = window_(loc), today = use && use.date === loc.date && use.flag === CT_REVERSED_UNTIL, cost = today && use.pt >= w.end ? 1 : 2;
   if (!reauth && loc.min >= w.start && loc.min <= USE_END && !(today && use.stop) && (!today || now - use.t >= useGap(loc, c) * 60000) && c.dn + cost <= Math.ceil((MONTH_CAP - c.n + c.dn) / loc.left) && c.n + cost <= MONTH_CAP) {
     await env.SOLAR.put("calls", JSON.stringify({ month: loc.month, n: c.n + cost, day: loc.date, dn: c.dn + cost, t: c.t }));
-    use = await pullUse(env, use, now, loc, c);
+    use = await pullUse(env, today ? use : null, now, loc, c);
     await env.SOLAR.put("use", JSON.stringify(use));
   }
   const shown = use && use.date === loc.date ? { asOf: use.t, err: use.err, ...(use.out || { hours: [], solar: [], wh: 0 }) } : null;

@@ -42,7 +42,7 @@ globalThis.fetch = async (url, opts = {}) => {
     for (let e = a + step; e <= T / 1000 - 600; e += step) {
       const m = (e - a) / 60, sun = m > 460 && m <= 1000 ? 4000 : 0, home = HOME, wh = (w) => Math.round(w * step / 3600);
       if (micro) { if (m > 460 && m <= 1000) iv.push({ end_at: e, devices_reporting: 24, powr: sun, enwh: wh(sun) }); }
-      else iv.push({ end_at: e, devices_reporting: 1, enwh: mode === "reversed" ? wh(2 * sun - home) : mode === "clamped" ? Math.max(0, wh(2 * sun - home)) : wh(home) });
+      else iv.push({ end_at: e, devices_reporting: 1, enwh: mode === "reversed" || (mode === "swap" && m <= 540) ? wh(2 * sun - home) : mode === "clamped" ? Math.max(0, wh(2 * sun - home)) : wh(home) });
     }
     return new Response(JSON.stringify({ system_id: 1, granularity: "day", intervals: iv }));
   }
@@ -118,8 +118,8 @@ assert.equal((await GET(new Request("https://x.test/api/relay?r=nope"))).status,
   for (let i = 0; i < 40; i++) { T = Date.parse("2026-12-19T11:30:00Z") + i * 5 * minute; await call("/data"); } // 06:30 onwards, polled every 5 minutes
   const used = log.slice(mark).filter((l) => l.includes("/summary")).length; assert.ok(used >= 5 && used <= 9, "no calls before sunrise, then about one every 22 min: " + used); }
 // Home use beside solar: a whole day, polled every 15 minutes, with the meter backwards.
-const day = async (n0, every = 15) => { kv.delete("use"); kv.delete("data"); kv.set("calls", JSON.stringify({ month: "2026-12", n: n0, day: "", dn: 0, t: 0 })); const mark = log.length; let last;
-  for (let t = Date.parse("2026-12-20T05:00:00Z"); t < Date.parse("2026-12-21T04:59:00Z"); t += every * minute) { T = t; last = (await call("/data")).body; }
+const day = async (n0, every = 15, on = "2026-12-20") => { kv.delete("use"); kv.delete("data"); kv.set("calls", JSON.stringify({ month: "2026-12", n: n0, day: "", dn: 0, t: 0 })); const mark = log.length; let last;
+  const t0 = Date.parse(on + "T05:00:00Z"); for (let t = t0; t < t0 + 24 * 60 * minute - minute; t += every * minute) { T = t; last = (await call("/data")).body; }
   const l = log.slice(mark).filter((x) => x.includes("/systems/")); return { last, all: l.length, sum: l.filter((x) => x.includes("/summary")).length, use: l.filter((x) => x.includes("/telemetry/")).length }; };
 { const x = await day(588), u = x.last.use; // 588 used, 12 days left: a share of 31
   console.log("day:", x.all, "calls,", x.sum, "summary,", x.use, "home use;", u.hours.length, "hours,", u.wh, "Wh");
@@ -128,6 +128,10 @@ const day = async (n0, every = 15) => { kv.delete("use"); kv.delete("data"); kv.
   assert.deepEqual(u.solar.find((h) => h[0] === 12), [12, 3996]);
   mode = "right"; const y = await day(588); assert.equal(y.last.use.err, "meter", "a fixed meter with the old flag shows nothing"); assert.equal(y.last.use.hours.length, 0); assert.ok(y.last.use.solar.length > 5);
   mode = "clamped"; assert.equal((await day(588)).last.use.err, "meter");
+  // The swap: backwards until 9 AM on Dec 24, right after it, and right all day from Dec 25.
+  mode = "swap"; const s1 = (await day(700, 15, "2026-12-24")).last.use; assert.equal(s1.err, null); assert.ok(s1.hours.length >= 21 && s1.hours.every(([, w]) => Math.abs(w - HOME) < 60), "swap day: " + JSON.stringify(s1.hours));
+  mode = "right"; const s2 = (await day(730, 15, "2026-12-25")).last.use; assert.equal(s2.err, null); assert.ok(s2.hours.length >= 21 && s2.hours.every(([, w]) => Math.abs(w - HOME) < 60));
+  mode = "reversed"; assert.equal((await day(730, 15, "2026-12-25")).last.use.err, "meter", "still backwards after the swap: shows nothing");
   mode = "reversed"; denyUse = true; const z = await day(588); assert.equal(z.last.use.err, "production_micro 401"); assert.equal(z.use, 1, "asks once a day if the plan says no"); assert.equal(z.last.status, "ok"); denyUse = false;
 }
 console.log("relay ok,", log.length, "fetches");
